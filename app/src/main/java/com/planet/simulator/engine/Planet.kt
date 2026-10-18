@@ -129,6 +129,61 @@ class Planet(
         lightDirX = x / len
         lightDirY = y / len
         lightDirZ = 1f / len
+        // 光照变化会让球体查找表失效
+        lutRadius = -1f
+    }
+
+    // ---- 球体裁剪渲染缓存 ----
+    // 逐像素 drawRect 在半径 600+ 时每帧要画 10 万次，会把渲染线程彻底堵死（假死/黑屏），
+    // 这里改成：预计算一次「屏幕像素 -> 球面经纬度」查找表，再按当前自转角偏移写入小位图，
+    // 整帧只做一次 drawBitmap。
+    private var lutRadius = -1f
+    private var lutSize = 0
+    private var lutValid: BooleanArray? = null
+    private var lutRowBase: IntArray? = null
+    private var lutCol: IntArray? = null
+    private var lutShade: IntArray? = null
+    private var spherePixels: IntArray? = null
+    private var sphereBitmap: Bitmap? = null
+    private val spherePaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val sphereDst = RectF()
+    private var cachedOffset = -1
+
+    private fun ensureSphereCache() {
+        if (lutRadius == radius && sphereBitmap != null) return
+        val n = (radius * 0.35f).toInt().coerceIn(160, 256)
+        val valid = BooleanArray(n * n)
+        val rowBase = IntArray(n * n)
+        val colArr = IntArray(n * n)
+        val shade = IntArray(n * n)
+        val step = radius * 2f / n
+        val r2 = radius * radius
+        val pi = PI.toFloat()
+        val twoPi = pi * 2f
+        for (j in 0 until n) {
+            val dy = -radius + j * step
+            for (i in 0 until n) {
+                val idx = j * n + i
+                val dx = -radius + i * step
+                val d2 = dx * dx + dy * dy
+                if (d2 >= r2) continue
+                val nx = dx / radius
+                val ny = dy / radius
+                val nz = sqrt((1f - d2 / r2).coerceAtLeast(0f))
+                val dot = nx * lightDirX + ny * lightDirY + nz * lightDirZ
+                shade[idx] = ((0.16f + dot.coerceAtLeast(0f) * 0.92f) * 256f).toInt().coerceIn(6, 300)
+                colArr[idx] = (((atan2(nx, nz) + pi) / twoPi) * texW).toInt().coerceIn(0, texW - 1)
+                val v = asin(ny.coerceIn(-1f, 1f))
+                rowBase[idx] = (((v + pi / 2f) / pi) * texH).toInt().coerceIn(0, texH - 1) * texW
+                valid[idx] = true
+            }
+        }
+        lutValid = valid; lutRowBase = rowBase; lutCol = colArr; lutShade = shade
+        spherePixels = IntArray(n * n)
+        sphereBitmap = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888)
+        lutSize = n
+        cachedOffset = -1
+        lutRadius = radius
     }
 
     // 星空背景
@@ -147,6 +202,8 @@ class Planet(
         damages.clear()
         rotation = Random.nextFloat() * PI.toFloat() * 2f
         buildTexture()
+        // 自转角随机变化后，强制重算球体位图
+        cachedOffset = -1
     }
 
     private fun buildTexture() {
@@ -362,52 +419,47 @@ class Planet(
         canvas.drawCircle(centerX, centerY, radius * 1.15f, atmPaint)
     }
 
-    /** 真正的 3D 球体投影渲染 */
+    /** 3D 球体投影渲染：查找表 + 位图，整帧只有一次 drawBitmap */
     private fun drawSphere(canvas: Canvas) {
         val tex = surfacePixels ?: return
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        val step = 2 // 像素步进，加快渲染
-        val r2 = radius * radius
+        ensureSphereCache()
+        val n = lutSize
+        val bmp = sphereBitmap ?: return
+        val valid = lutValid ?: return
+        val rowBase = lutRowBase ?: return
+        val colArr = lutCol ?: return
+        val shade = lutShade ?: return
+        val px = spherePixels ?: return
 
-        for (dy in -radius.toInt()..radius.toInt() step step) {
-            for (dx in -radius.toInt()..radius.toInt() step step) {
-                val d2 = dx.toFloat() * dx + dy.toFloat() * dy
-                if (d2 > r2) continue
-
-                // 计算 3D 点法向量
-                val nx = dx / radius
-                val ny = dy / radius
-                val nz = sqrt((1f - d2 / r2).coerceAtLeast(0f))
-
-                // 光照
-                val dot = nx * lightDirX + ny * lightDirY + nz * lightDirZ
-                val lighting = (0.15f + dot * 0.85f).coerceIn(0f, 1f)
-
-                // 计算纹理坐标
-                val u = (atan2(nx, nz) + rotation)
-                val v = asin(ny).coerceIn(-PI.toFloat() / 2f, PI.toFloat() / 2f)
-                val uNorm = ((u + PI.toFloat()) / (PI.toFloat() * 2f)).coerceIn(0f, 1f)
-                val vNorm = ((v + PI.toFloat() / 2f) / PI.toFloat()).coerceIn(0f, 1f)
-
-                val tx = (uNorm * texW).toInt().coerceIn(0, texW - 1)
-                val ty = (vNorm * texH).toInt().coerceIn(0, texH - 1)
-
-                var color = tex[ty * texW + tx]
-
-                // 光照应用
-                val a = color and 0xFF000000.toInt()
-                val r = ((color shr 16) and 0xFF) * lighting
-                val g = ((color shr 8) and 0xFF) * lighting
-                val b = (color and 0xFF) * lighting
-                color = a or (r.toInt() shl 16) or (g.toInt() shl 8) or b.toInt()
-
-                canvas.drawRect(
-                    centerX + dx, centerY + dy,
-                    centerX + dx + step, centerY + dy + step,
-                    ColorPaintWrapper(paint, color)
-                )
+        // 自转角对应的纹理列偏移；只有偏移真正变化时才重算位图（每帧省下大量计算）
+        var off = ((rotation / (PI.toFloat() * 2f)) * texW).toInt() % texW
+        if (off < 0) off += texW
+        if (off != cachedOffset) {
+            cachedOffset = off
+            val total = n * n
+            var idx = 0
+            while (idx < total) {
+                if (!valid[idx]) {
+                    px[idx] = 0
+                } else {
+                    var col = colArr[idx] + off
+                    if (col >= texW) col -= texW
+                    val c = tex[rowBase[idx] + col]
+                    val s = shade[idx]
+                    val r = (((c shr 16) and 0xFF) * s) shr 8
+                    val g = (((c shr 8) and 0xFF) * s) shr 8
+                    val b = ((c and 0xFF) * s) shr 8
+                    px[idx] = 0xFF000000.toInt() or
+                        ((if (r > 255) 255 else r) shl 16) or
+                        ((if (g > 255) 255 else g) shl 8) or
+                        (if (b > 255) 255 else b)
+                }
+                idx++
             }
+            bmp.setPixels(px, 0, n, 0, 0, n, n)
         }
+        sphereDst.set(centerX - radius, centerY - radius, centerX + radius, centerY + radius)
+        canvas.drawBitmap(bmp, null, sphereDst, spherePaint)
     }
 
     private fun drawDamageOnSphere(canvas: Canvas) {
@@ -479,15 +531,4 @@ private fun blend(c1: Int, c2: Int, t: Float): Int {
     val g = ((g1 + (g2 - g1) * t2).toInt().coerceIn(0, 255))
     val b = ((b1 + (b2 - b1) * t2).toInt().coerceIn(0, 255))
     return (a shl 24) or (r shl 16) or (g shl 8) or b
-}
-
-/** Paint 包装器，因为 Canvas.drawRect 需要 Paint 参数 */
-private fun Paint(color: Int): Paint = Paint(Paint.ANTI_ALIAS_FLAG).also { it.color = color }
-
-// 辅助扩展：用颜色创建 Paint
-private fun ColorPaintWrapper(base: Paint, color: Int): Paint {
-    base.color = color
-    base.style = Paint.Style.FILL
-    base.strokeWidth = 0f
-    return base
 }

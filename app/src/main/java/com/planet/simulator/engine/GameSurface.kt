@@ -16,8 +16,11 @@ import kotlin.random.Random
 
 class GameSurface(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
 
-    private val thread = GameThread()
+    /** 渲染线程与主线程共享状态的唯一锁，避免并发修改集合导致崩溃 */
+    private val lock = Any()
+    private var renderThread: GameThread? = null
     private lateinit var planet: Planet
+    private var planetReady = false
     private val ps = ParticleSystem()
     private val activeWeapons = mutableListOf<Weapon>()
 
@@ -53,34 +56,58 @@ class GameSurface(context: Context) : SurfaceView(context), SurfaceHolder.Callba
 
     init {
         holder.addCallback(this)
-        vibrator = (context.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator)
+        // 部分设备/模拟器没有震动马达，getSystemService 可能返回 null，
+        // 直接用 as 强转会抛异常导致启动即崩溃，这里改为安全转换。
+        vibrator = (context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator)
     }
 
     private fun vibrate(ms: Long) = try {
         vibrator?.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
     } catch (_: Exception) {}
 
-    override fun surfaceCreated(h: SurfaceHolder) { thread.setRunning(true); thread.start() }
+    override fun surfaceCreated(h: SurfaceHolder) {
+        // 星球可能还没初始化（首次启动时 surfaceCreated 早于 surfaceChanged）。
+        // 如果此时启动渲染线程，第一帧就会访问未初始化的 planet 并直接崩溃。
+        if (planetReady) startRenderThread()
+    }
+
     override fun surfaceChanged(holder: SurfaceHolder, f: Int, width: Int, height: Int) {
-        this.w = width.toFloat(); this.h = height.toFloat(); initPlanet()
+        this.w = width.toFloat(); this.h = height.toFloat()
+        synchronized(lock) { initPlanet() }
+        startRenderThread()
     }
-    override fun surfaceDestroyed(h: SurfaceHolder) {
-        thread.setRunning(false)
-        var r = true; while (r) { try { thread.join(); r = false } catch (_: InterruptedException) {} }
+
+    override fun surfaceDestroyed(h: SurfaceHolder) { stopRenderThread() }
+
+    fun resume() { if (planetReady) startRenderThread() }
+    fun pause() { stopRenderThread() }
+    fun destroy() { stopRenderThread() }
+
+    /** 每次 surface 重建都新建线程（Thread 不能被重复 start()） */
+    private fun startRenderThread() {
+        if (renderThread != null) return
+        val t = GameThread()
+        renderThread = t
+        t.setRunning(true)
+        t.start()
     }
-    fun resume() { thread.setRunning(true) }
-    fun pause() { thread.setRunning(false) }
-    fun destroy() { thread.setRunning(false) }
+
+    private fun stopRenderThread() {
+        val t = renderThread ?: return
+        renderThread = null
+        t.setRunning(false)
+        try { t.join(800) } catch (_: InterruptedException) {}
+    }
 
     private fun initPlanet() {
         val r = (w.coerceAtLeast(h) * 0.28f).coerceAtLeast(150f)
         planet = Planet(w / 2, h / 2, r, PlanetType.byId(planetIdx))
         planet.regenerate()
+        planet.setLightDirection(-0.3f, -0.4f)
         population = planet.type.population
         totalDamage = 0f; totalCasualties = 0L
         activeWeapons.clear(); ps.clear()
-        // 光照方向：从右上
-        planet.setLightDirection(-0.3f, -0.4f)
+        planetReady = true
     }
 
     inner class GameThread : Thread() {
@@ -92,13 +119,21 @@ class GameSurface(context: Context) : SurfaceView(context), SurfaceHolder.Callba
                 val now = System.nanoTime()
                 val dt = ((now - last) / 1_000_000_000f).coerceAtMost(0.05f)
                 last = now
-                val canvas: Canvas? = try { holder.lockCanvas(null) } catch (_: Exception) { null }
-                if (canvas != null) {
-                    synchronized(holder) {
-                        if (!paused) update(dt * speed)
-                        drawFrame(canvas)
+                var canvas: Canvas? = null
+                try {
+                    canvas = holder.lockCanvas(null)
+                    if (canvas != null) {
+                        synchronized(lock) {
+                            if (!paused) update(dt * speed)
+                            drawFrame(canvas)
+                        }
                     }
-                    try { holder.unlockCanvasAndPost(canvas) } catch (_: Exception) {}
+                } catch (t: Throwable) {
+                    // 单帧渲染异常只跳过该帧，不能让整个应用崩溃
+                } finally {
+                    if (canvas != null) {
+                        try { holder.unlockCanvasAndPost(canvas) } catch (_: Throwable) {}
+                    }
                 }
             }
         }
@@ -130,6 +165,7 @@ class GameSurface(context: Context) : SurfaceView(context), SurfaceHolder.Callba
 
     private fun drawFrame(c: Canvas) {
         c.drawColor(Color.BLACK)
+        if (!planetReady) return
         val shakeX = if (screenShake > 0.5f) (Random.nextFloat() - 0.5f) * screenShake else 0f
         val shakeY = if (screenShake > 0.5f) (Random.nextFloat() - 0.5f) * screenShake else 0f
         c.save(); c.translate(shakeX, shakeY)
@@ -276,25 +312,32 @@ class GameSurface(context: Context) : SurfaceView(context), SurfaceHolder.Callba
     }
 
     private fun drawPlanetSelect(c: Canvas) {
-        val pw = 420f; val ph = 420f
+        val pCols = 2
+        val rows = (PlanetType.entries.size + pCols - 1) / pCols
+        val gap = 12f
+        val rowPitch = gap + 18f
+        val pw = (w - 60f).coerceAtMost(440f)
+        val ph = (h - 60f).coerceAtMost(720f)
         val px = (w - pw) / 2; val py = (h - ph) / 2
         paint.color = 0x99000000.toInt(); c.drawRect(0f, 0f, w, h, paint)
         drawPanel(c, px, py, pw, ph, 12f)
 
         paint.textAlign = Paint.Align.CENTER; paint.color = Color.WHITE
         paint.textSize = 26f; paint.typeface = Typeface.DEFAULT_BOLD
-        c.drawText("选择星球 / 系统", w / 2, py + 40f, paint)
+        c.drawText("选择星球 / 系统", w / 2, py + 42f, paint)
 
         planetBtns.clear()
-        val pCols = 2; val pRows = 4
-        val sz = 160f; val gap = 15f
+        // 按可用高度动态计算格子尺寸，保证 7 个星球全部可见可点（旧布局会溢出只能点前 4 个）
+        val headerH = 62f; val footerH = 54f
+        val szByH = (ph - headerH - footerH - (rows - 1) * rowPitch) / rows
+        val szByW = (pw - 40f - (pCols - 1) * gap) / pCols
+        val sz = minOf(szByH, szByW)
         val tx = px + (pw - (pCols * sz + (pCols - 1) * gap)) / 2
-        val ty = py + 60f
+        val ty = py + headerH
         PlanetType.entries.forEachIndexed { i, pt ->
-            val col = i % pCols; val row = i / pRows
+            val col = i % pCols; val row = i / pCols
             val bx = tx + col * (sz + gap)
-            val by = ty + row * (sz + gap)
-            if (by + sz > py + ph - 50f) return@forEachIndexed
+            val by = ty + row * rowPitch
             val selected = i == planetIdx
             val r = RectF(bx, by, bx + sz, by + sz)
             planetBtns.add(r)
@@ -307,20 +350,21 @@ class GameSurface(context: Context) : SurfaceView(context), SurfaceHolder.Callba
             c.drawRoundRect(r, 10f, 10f, paint)
 
             // 星球预览
-            val cx = bx + sz / 2; val cy = by + sz * 0.4f
-            paint.shader = RadialGradient(cx - 10f, cy - 10f, 40f,
+            val cx = bx + sz / 2; val cy = by + sz * 0.36f
+            val pr = sz * 0.24f
+            paint.shader = RadialGradient(cx - pr * 0.3f, cy - pr * 0.3f, pr * 1.2f,
                 palettes[pt]!!.landHigh, palettes[pt]!!.oceanDeep, Shader.TileMode.CLAMP)
             paint.style = Paint.Style.FILL
-            c.drawCircle(cx, cy, 38f, paint)
+            c.drawCircle(cx, cy, pr, paint)
             paint.shader = null
             paint.color = 0x44FFFFFF.toInt()
-            c.drawCircle(cx, cy, 50f, paint)
+            c.drawCircle(cx, cy, pr * 1.3f, paint)
 
             // 名字
-            paint.color = Color.WHITE; paint.textSize = 16f; paint.typeface = Typeface.DEFAULT_BOLD
-            c.drawText(pt.cnName, cx, by + sz - 35f, paint)
-            paint.color = Color.parseColor("#FFB0BEC5"); paint.textSize = 12f; paint.typeface = Typeface.DEFAULT
-            c.drawText("${pt.enName} | 人口 ${fmt(pt.population)}", cx, by + sz - 15f, paint)
+            paint.color = Color.WHITE; paint.textSize = sz * 0.115f; paint.typeface = Typeface.DEFAULT_BOLD
+            c.drawText(pt.cnName, cx, by + sz - sz * 0.26f, paint)
+            paint.color = Color.parseColor("#FFB0BEC5"); paint.textSize = sz * 0.085f; paint.typeface = Typeface.DEFAULT
+            c.drawText("${pt.enName} ${fmt(pt.population)}", cx, by + sz - sz * 0.10f, paint)
         }
 
         // 关闭
@@ -388,53 +432,60 @@ class GameSurface(context: Context) : SurfaceView(context), SurfaceHolder.Callba
     }
 
     // ---- 触控 ----
+    /**
+     * 触摸在主线程执行，而 UI 列表 uiButtons/weaponBtns/planetBtns 与武器列表由渲染线程每帧读写，
+     * 必须用同一把锁串行化，否则会抛 ConcurrentModificationException 导致闪退。
+     */
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        val x = e.x; val y = e.y
-        when (e.action) {
-            MotionEvent.ACTION_DOWN -> {
-                if (showPlanetSelect || showSettings) {
-                    planetBtns.forEachIndexed { i, r ->
-                        if (r.contains(x, y) && i < PlanetType.entries.size) {
-                            planetIdx = i; initPlanet(); showPlanetSelect = false
-                            vibrate(80); return true
+        synchronized(lock) {
+            if (!planetReady) return true
+            val x = e.x; val y = e.y
+            when (e.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    if (showPlanetSelect || showSettings) {
+                        planetBtns.forEachIndexed { i, r ->
+                            if (r.contains(x, y) && i < PlanetType.entries.size) {
+                                planetIdx = i; initPlanet(); showPlanetSelect = false
+                                vibrate(80); return true
+                            }
                         }
+                        // 检查 UI 按钮
+                        for (b in uiButtons) {
+                            if (x in b.x..b.x + b.w && y in b.y..b.y + b.h) { b.action(); vibrate(40); return true }
+                        }
+                        // 点空白处关闭弹窗
+                        showPlanetSelect = false; showSettings = false; return true
                     }
-                    // 检查 UI 按钮
+
                     for (b in uiButtons) {
                         if (x in b.x..b.x + b.w && y in b.y..b.y + b.h) { b.action(); vibrate(40); return true }
                     }
-                    // 点空白处关闭弹窗
-                    showPlanetSelect = false; showSettings = false; return true
-                }
 
-                for (b in uiButtons) {
-                    if (x in b.x..b.x + b.w && y in b.y..b.y + b.h) { b.action(); vibrate(40); return true }
-                }
+                    for ((r, i) in weaponBtns) {
+                        if (r.contains(x, y)) { selectedWeapon = i; vibrate(30); return true }
+                    }
 
-                for ((r, i) in weaponBtns) {
-                    if (r.contains(x, y)) { selectedWeapon = i; vibrate(30); return true }
-                }
-
-                val dc = sqrt((x - planet.centerX) * (x - planet.centerX) + (y - planet.centerY) * (y - planet.centerY))
-                if (dc < planet.radius * 1.5f) {
-                    dragging = true; lastDragX = x
-                }
-            }
-            MotionEvent.ACTION_MOVE -> {
-                if (dragging) {
-                    val dx = x - lastDragX; lastDragX = x
-                    planet.rotation += dx * 0.005f
-                }
-            }
-            MotionEvent.ACTION_UP -> {
-                if (dragging) {
-                    dragging = false
                     val dc = sqrt((x - planet.centerX) * (x - planet.centerX) + (y - planet.centerY) * (y - planet.centerY))
-                    if (dc > planet.radius * 1.5f) return true
+                    if (dc < planet.radius * 1.5f) {
+                        dragging = true; lastDragX = x
+                    }
                 }
-                val dc = sqrt((x - planet.centerX) * (x - planet.centerX) + (y - planet.centerY) * (y - planet.centerY))
-                if (dc < planet.radius * 2f) {
-                    fire(x, y); vibrate(100)
+                MotionEvent.ACTION_MOVE -> {
+                    if (dragging) {
+                        val dx = x - lastDragX; lastDragX = x
+                        planet.rotation += dx * 0.005f
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (dragging) {
+                        dragging = false
+                        val dc = sqrt((x - planet.centerX) * (x - planet.centerX) + (y - planet.centerY) * (y - planet.centerY))
+                        if (dc > planet.radius * 1.5f) return true
+                    }
+                    val dc = sqrt((x - planet.centerX) * (x - planet.centerX) + (y - planet.centerY) * (y - planet.centerY))
+                    if (dc < planet.radius * 2f) {
+                        fire(x, y); vibrate(100)
+                    }
                 }
             }
         }
