@@ -4,6 +4,8 @@ name: Deploy MathVerse (lczm.bbroot.com)
 # 这个仓库只作为 GitHub Pages 的宿主（GitHub Pages 每个仓库只能绑一个域名），
 # 构建内容始终取自公开仓库 lcz-ok/Learn 的 main 分支，用 VITE_SITE=math 构建数学站。
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
   schedule:
     - cron: "0 18 * * *"
