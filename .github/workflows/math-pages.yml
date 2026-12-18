@@ -1,0 +1,61 @@
+name: Deploy MathVerse (lczm.bbroot.com)
+
+# 数学站 lczm.bbroot.com 的发布流程：
+# 这个仓库本身只作为 GitHub Pages 的宿主（GitHub Pages 每个仓库只能绑一个域名），
+# 构建内容始终取自公开仓库 lcz-ok/Learn 的 main 分支，用 VITE_SITE=math 构建数学站。
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 18 * * *"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: math-pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout math source (lcz-ok/Learn)
+        uses: actions/checkout@v4
+        with:
+          repository: lcz-ok/Learn
+          ref: main
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build MathVerse
+        env:
+          VITE_API_BASE: https://37nfqdtoa74t6oe3rhy.traesite.cn
+        run: npm run build:math
+
+      - name: Custom domain + SPA fallback
+        run: |
+          echo "lczm.bbroot.com" > dist/CNAME
+          cp dist/index.html dist/404.html
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
