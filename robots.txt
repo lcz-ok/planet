@@ -1,0 +1,5 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://lczl.bbroot.com/sitemap.xml
+Sitemap: https://lczm.bbroot.com/sitemap-math.xml
