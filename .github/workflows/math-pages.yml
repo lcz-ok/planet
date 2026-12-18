@@ -1,7 +1,7 @@
 name: Deploy MathVerse (lczm.bbroot.com)
 
 # 数学站 lczm.bbroot.com 的发布流程：
-# 这个仓库本身只作为 GitHub Pages 的宿主（GitHub Pages 每个仓库只能绑一个域名），
+# 这个仓库只作为 GitHub Pages 的宿主（GitHub Pages 每个仓库只能绑一个域名），
 # 构建内容始终取自公开仓库 lcz-ok/Learn 的 main 分支，用 VITE_SITE=math 构建数学站。
 on:
   workflow_dispatch:
@@ -44,6 +44,20 @@ jobs:
         run: |
           echo "lczm.bbroot.com" > dist/CNAME
           cp dist/index.html dist/404.html
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+        with:
+          enablement: true
+
+      - name: Bind custom domain
+        continue-on-error: true
+        run: |
+          curl -sS -X PUT \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/${{ github.repository }}/pages \
+            -d '{"cname":"lczm.bbroot.com","build_type":"workflow"}' | head -c 400
 
       - uses: actions/upload-pages-artifact@v3
         with:
