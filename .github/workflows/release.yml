@@ -1,0 +1,148 @@
+name: Build and Release (MathVerse)
+
+# 数学站独立发布：只发布数学 App，和语言站互不混在一起。
+# 源码取自公开仓库 lcz-ok/Learn，安装后直接加载 https://lczm.bbroot.com，
+# 网站更新会自动同步，不需要重新发版。
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  VITE_API_BASE: https://37nfqdtoa74t6oe3rhy.traesite.cn
+  CAP_SITE: math
+  CAP_APP_ID: com.mathverse.app
+  CAP_APP_NAME: MathVerse
+  CAP_VERSION_CODE: "1"
+  CAP_VERSION_NAME: "1.0"
+
+jobs:
+  android:
+    name: Android APK (MathVerse)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: lcz-ok/Learn
+          ref: main
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build math web app
+        run: npm run build:math
+
+      - name: Sync Capacitor Android
+        run: npx cap sync android
+
+      - name: Build signed APK
+        run: |
+          chmod +x android/gradlew
+          cd android
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Rename APK
+        run: cp android/app/build/outputs/apk/release/app-release.apk "MathVerse-${GITHUB_REF_NAME}.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk-math
+          path: "MathVerse-*.apk"
+          if-no-files-found: error
+
+  desktop-windows:
+    name: Desktop MathVerse (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: lcz-ok/Learn
+          ref: main
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies
+        working-directory: desktop-math
+        run: npm install
+
+      - name: Package portable exe
+        working-directory: desktop-math
+        run: npx electron-builder --win portable --publish never
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-math-windows
+          path: desktop-math/release/*.exe
+          if-no-files-found: error
+
+  desktop-linux:
+    name: Desktop MathVerse (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: lcz-ok/Learn
+          ref: main
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies
+        working-directory: desktop-math
+        run: npm install
+
+      - name: Package AppImage
+        working-directory: desktop-math
+        run: npx electron-builder --linux AppImage --publish never
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-math-linux
+          path: desktop-math/release/*.AppImage
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: [android, desktop-windows, desktop-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-assets
+          merge-multiple: true
+
+      - name: List assets
+        run: ls -lh dist-assets
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: MathVerse ${{ github.ref_name }}
+          body: |
+            MathVerse（数学站）${{ github.ref_name }}。
+
+            - 手机端：MathVerse-${{ github.ref_name }}.apk
+            - 电脑端：Windows 便携版 exe、Linux AppImage
+            - 网页端：https://lczm.bbroot.com
+
+            手机与电脑端直接加载线上网站，网站更新会自动同步，无需重新安装。
+            未注册登录只能浏览使用介绍，登录后才能进入课程、保存学习进度。
+            账号与语言站共用：注册一次两边都能登录，进度云端同步。
+          files: dist-assets/*
+          fail_on_unmatched_files: true
