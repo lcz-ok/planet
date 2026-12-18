@@ -1,8 +1,9 @@
-name: Deploy MathVerse (lczm.bbroot.com)
+name: Build and Publish MathVerse
 
-# 数学站 lczm.bbroot.com 的发布流程：
-# 这个仓库只作为 GitHub Pages 的宿主（GitHub Pages 每个仓库只能绑一个域名），
-# 构建内容始终取自公开仓库 lcz-ok/Learn 的 main 分支，用 VITE_SITE=math 构建数学站。
+# 数学站 lczm.bbroot.com 的自动发布：
+# 本仓库只作为 GitHub Pages 的宿主（Pages 每个仓库只能绑一个域名），
+# 页面内容始终从公开仓库 lcz-ok/Learn 的 main 分支构建（VITE_SITE=math），
+# 构建结果推送到本仓库的 gh-pages 分支，Pages 从该分支发布并读取 CNAME。
 on:
   push:
     branches: [main]
@@ -11,16 +12,14 @@ on:
     - cron: "0 18 * * *"
 
 permissions:
-  contents: read
-  pages: write
-  id-token: write
+  contents: write
 
 concurrency:
   group: math-pages
   cancel-in-progress: true
 
 jobs:
-  build:
+  publish:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout math source (lcz-ok/Learn)
@@ -42,36 +41,16 @@ jobs:
           VITE_API_BASE: https://37nfqdtoa74t6oe3rhy.traesite.cn
         run: npm run build:math
 
-      - name: Custom domain + SPA fallback
+      - name: Add custom domain and SPA fallback
         run: |
           echo "lczm.bbroot.com" > dist/CNAME
           cp dist/index.html dist/404.html
 
-      - name: Setup Pages
-        uses: actions/configure-pages@v5
-        with:
-          enablement: true
-
-      - name: Bind custom domain
-        continue-on-error: true
+      - name: Push to gh-pages
         run: |
-          curl -sS -X PUT \
-            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-            -H "Accept: application/vnd.github+json" \
-            https://api.github.com/repos/${{ github.repository }}/pages \
-            -d '{"cname":"lczm.bbroot.com","build_type":"workflow"}' | head -c 400
-
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: dist
-
-  deploy:
-    needs: build
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
+          cd dist
+          git init -q -b gh-pages
+          git add -A
+          git -c user.name="github-actions" -c user.email="actions@users.noreply.github.com" \
+            commit -q -m "deploy: MathVerse $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" gh-pages
